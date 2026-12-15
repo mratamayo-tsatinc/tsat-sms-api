@@ -492,6 +492,11 @@ class CashierSummaryController
         // (harmless if a client passes it in mode=account) but only ever
         // applied to the WHERE clause below when $mode === 'fee' — see the
         // docblock above for why Per Account never honors this filter.
+        // includeMissing — mode=fee only. '1'/'true'/'on' turns it on; any
+        // other value or omission leaves the original behavior untouched
+        // (only registrations that actually carry the fee are listed).
+        $includeMissing = in_array(strtolower(trim($_GET['includeMissing'] ?? '')), ['1', 'true', 'on', 'yes'], true);
+
         $feeIDsRaw = trim($_GET['feeIDs'] ?? '');
         $feeIDs = $feeIDsRaw !== ''
             ? array_values(array_unique(array_filter(array_map('trim', explode(',', $feeIDsRaw)), fn($f) => $f !== '')))
@@ -516,6 +521,13 @@ class CashierSummaryController
         // through the assessed/paidTbl subqueries, which have no "a"
         // alias to hang this condition off), so this is intentionally
         // gated to $mode === 'fee' rather than added unconditionally above.
+        // Snapshot of the registration-level filters BEFORE the fee condition
+        // is added — _buildMissingFeeRecords() needs the registration scope
+        // without the a.feeID restriction (a registration missing the fee
+        // has no assessment row to match that restriction against).
+        $regWhere  = implode(' AND ', $conditions);
+        $regParams = $params;
+
         if ($mode === 'fee' && !empty($feeIDs)) {
             $feePlaceholders = implode(',', array_fill(0, count($feeIDs), '?'));
             $conditions[] = "a.feeID IN ($feePlaceholders)";
@@ -528,6 +540,23 @@ class CashierSummaryController
         $records = $mode === 'account'
             ? $this->_buildAccountModeRecords($db, $where, $params, $balanceStatus, $statusCounts)
             : $this->_buildFeeModeRecords($db, $where, $params, $balanceStatus, $statusCounts);
+
+        // includeMissing — mode=fee only, and only meaningful when fee(s)
+        // are selected. Appends one "No Assessment" row for every
+        // in-scope registration (same student/class/program/year-level
+        // filters, NOT the fee filter) that has no ACTIVE assessment for
+        // a selected fee, so the report can answer "who was left out of
+        // this fee?". Without this, mode=fee only ever reads tblAssessments,
+        // so a registration missing the fee can never appear.
+        $missingCount = 0;
+        if ($mode === 'fee' && $includeMissing && !empty($feeIDs)) {
+            $missing = $this->_buildMissingFeeRecords($db, $regWhere, $regParams, $feeIDs, $balanceStatus, $statusCounts);
+            $missingCount = count($missing);
+            if ($missingCount > 0) {
+                $records = array_merge($records, $missing);
+                usort($records, fn($a, $b) => strcmp($a['studentName'], $b['studentName']) ?: strcmp($a['feeCode'], $b['feeCode']));
+            }
+        }
 
         // grandOutstanding sums POSITIVE balances only. With the status
         // filter now able to return overpaid records, a plain sum of
@@ -557,8 +586,12 @@ class CashierSummaryController
             'mode'             => $mode,
             'academicYear'     => $term['academicYear'],
             'semester'         => $term['semester'],
-            'filters'          => ['q' => $q, 'programID' => $programID, 'sectionID' => $sectionID, 'yearLevel' => $yearLevel, 'feeIDs' => $feeIDs, 'balanceStatus' => $balanceStatus],
+            'filters'          => ['q' => $q, 'programID' => $programID, 'sectionID' => $sectionID, 'yearLevel' => $yearLevel, 'feeIDs' => $feeIDs, 'balanceStatus' => $balanceStatus, 'includeMissing' => ($mode === 'fee' && $includeMissing && !empty($feeIDs))],
             'count'            => count($records),
+            // How many of the returned rows are "registration has no
+            // active assessment for a selected fee" rows (0 unless
+            // includeMissing was applied).
+            'missingCount'     => $missingCount,
             // Records in scope before the balanceStatus filter, and the
             // status breakdown of that scope — see docblock above.
             'scopeCount'       => array_sum($statusCounts),
@@ -569,7 +602,8 @@ class CashierSummaryController
             'grandOutstanding' => number_format($grandOutstanding, 2, '.', ''),
             'generatedAt'      => date('Y-m-d H:i:s'),
             'preparedBy'       => $preparedBy,
-            'message'          => count($records) . ' record(s) found.',
+            'message'          => count($records) . ' record(s) found.' .
+                ($missingCount > 0 ? ' (' . $missingCount . ' without the selected fee)' : ''),
         ]);
     }
 
@@ -794,6 +828,88 @@ class CashierSummaryController
         }
 
         usort($out, fn($a, $b) => strcmp($a['studentName'], $b['studentName']) ?: strcmp($a['feeCode'], $b['feeCode']));
+        return $out;
+    }
+
+    // ── Per Fee, "include registrations without the fee" ──────────────────
+    // One row per (in-scope registration x selected fee) where the
+    // registration has NO active assessment line for that fee. Scope is the
+    // same registration-level filters as everything else ($regWhere/
+    // $regParams: term, program, section, year level, student search) —
+    // deliberately WITHOUT the a.feeID restriction.
+    //
+    // "Active" follows the same rule as the rest of this controller:
+    // COALESCE(isActive, 1) = 1. A registration whose only line for the
+    // fee is voided (isActive = 0) therefore counts as missing it, which
+    // is what a "was this fee left out?" audit wants.
+    //
+    // Rows use status 'no_assessment' (existing status key/label, so the
+    // Balance Status filter's "No Assessment" option can isolate them).
+    // They are counted into $statusCounts like every other in-scope row,
+    // BEFORE the status filter, so scopeCount stays truthful. Amounts are
+    // all zero, so they never affect grandAssessed/grandPaid/grandOutstanding.
+    // Param order matters: the fee-ID placeholders sit in the JOIN, which
+    // precedes the WHERE, so they are bound first.
+    private function _buildMissingFeeRecords($db, string $regWhere, array $regParams, array $feeIDs, string $balanceStatus, array &$statusCounts): array
+    {
+        $feePlaceholders = implode(',', array_fill(0, count($feeIDs), '?'));
+        $sql = "
+            SELECT
+                r.RegistrationNumber, r.studentNumber, r.sectionID, r.programID, r.yearLevel,
+                s.lastName, s.firstName, s.middleName, s.middleInitial, s.nameExtension,
+                sec.sectionName,
+                prog.programCode, prog.programDescription,
+                f.feeID, f.feeCode, f.feeNote
+            FROM tblRegistrations r
+            JOIN tblStudents s         ON s.studentNumber = r.studentNumber
+            LEFT JOIN tblSections sec  ON sec.sectionID = r.sectionID
+            LEFT JOIN tblPrograms prog ON prog.programID = r.programID
+            JOIN tblFees f             ON f.feeID IN ($feePlaceholders)
+            WHERE $regWhere
+              AND NOT EXISTS (
+                  SELECT 1 FROM tblAssessments a
+                  WHERE a.registrationNumber = r.RegistrationNumber
+                    AND a.feeID = f.feeID
+                    AND COALESCE(a.isActive, 1) = 1
+              )
+        ";
+        $stmt = $db->prepare($sql);
+        $stmt->execute(array_merge($feeIDs, $regParams));
+
+        $referenceData = new \App\Services\ReferenceDataService();
+        $status = 'no_assessment';
+        $out = [];
+        foreach ($stmt->fetchAll() as $row) {
+            $statusCounts[$status]++;
+            if (!$this->_statusMatchesFilter($status, $balanceStatus)) continue;
+
+            $out[] = [
+                'assessmentID'       => '',
+                'registrationNumber' => (string)($row['RegistrationNumber'] ?? ''),
+                'studentNumber'      => (string)($row['studentNumber'] ?? ''),
+                'studentName'        => $referenceData->buildStudentFullName($row),
+                'homeClass'          => (string)($row['sectionName'] ?? '') ?: (string)($row['sectionID'] ?? ''),
+                'program'            => $this->_buildProgramLabel($row),
+                'courseCode'         => $this->_buildProgramCode($row),
+                'yearLevel'          => (string)($row['yearLevel'] ?? ''),
+                'classCode'          => $this->_buildClassCode($row),
+                'feeCode'            => (string)($row['feeCode'] ?? ''),
+                'feeDescription'     => (string)($row['feeNote'] ?? ''),
+                'assessedAmount'     => '0.00',
+                'paidAmount'         => '0.00',
+                'balance'            => '0.00',
+                'paymentDateDisplay' => null,
+                'dateCreatedDisplay' => null,
+                'balanceStatus'      => $status,
+                'balanceStatusLabel' => self::BALANCE_STATUS_LABELS[$status],
+                // Lets the client tell a "fee missing" row apart from a
+                // real assessment line without inferring it from amounts.
+                'missingFee'         => true,
+                'balanceRaw'         => 0.0,
+                'assessedRaw'        => 0.0,
+                'paidRaw'            => 0.0,
+            ];
+        }
         return $out;
     }
 
