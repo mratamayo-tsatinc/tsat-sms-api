@@ -106,6 +106,11 @@ return [
         'api/cashier/outstanding-balance/bootstrap' => [\App\Controllers\CashierSummaryController::class, 'outstandingBalanceBootstrap'],
         // Powers both card views (mode=account|fee).
         'api/cashier/outstanding-balance/report'    => [\App\Controllers\CashierSummaryController::class, 'outstandingBalanceReport'],
+        // "View Account Summary" modal on the Per Account cards: ALL active
+        // assessment lines of one registration with paid/balance per line
+        // (api/cashier/balances only returns lines that still owe money, so
+        // a fully paid student would show an empty modal).
+        'api/cashier/outstanding-balance/account-summary' => [\App\Controllers\CashierSummaryController::class, 'outstandingBalanceAccountSummary'],
 	
 		// ── Loading module: Teachers ──
 		'api/subject-loading/teachers'        => [\App\Controllers\SubjectLoading\TeacherController::class, 'list'],
