@@ -607,6 +607,99 @@ class CashierSummaryController
         ]);
     }
 
+    // ── Outstanding Balance → "View Account Summary" modal ────────────────
+    // GET registrationNumber=<RegistrationNumber>
+    //
+    // Returns EVERY active assessment line of one registration with what
+    // was paid against it — fully paid lines included. This exists because
+    // api/cashier/balances (CashierController::balances()) is the payment
+    // screen's "what can still be paid" list and deliberately returns only
+    // lines with a balance, so a fully paid student came back with nothing.
+    // Read-only; same active rule as the report (COALESCE(isActive, 1) = 1)
+    // and the same net figure as the Per Account card
+    // (outstandingBalance = total assessed - total paid).
+    public function outstandingBalanceAccountSummary()
+    {
+        $registrationNumber = trim($_GET['registrationNumber'] ?? '');
+        if ($registrationNumber === '') {
+            http_response_code(422);
+            echo json_encode(['ok' => false, 'message' => 'registrationNumber is required.']);
+            return;
+        }
+
+        $db = Database::getConnection();
+
+        $stmt = $db->prepare("
+            SELECT r.RegistrationNumber, r.studentNumber, r.academicYear, r.semester,
+                   s.lastName, s.firstName, s.middleName, s.middleInitial, s.nameExtension
+            FROM tblRegistrations r
+            JOIN tblStudents s ON s.studentNumber = r.studentNumber
+            WHERE r.RegistrationNumber = ?
+            LIMIT 1
+        ");
+        $stmt->execute([$registrationNumber]);
+        $reg = $stmt->fetch();
+        if (!$reg) {
+            http_response_code(404);
+            echo json_encode(['ok' => false, 'message' => 'Registration not found.']);
+            return;
+        }
+
+        // The paid-per-assessment subquery is limited to this registration's
+        // assessments (second join) instead of grouping all of
+        // tblPaymentDetails, so it stays cheap on production-sized data.
+        $stmt = $db->prepare("
+            SELECT a.assessmentID, a.amount, f.feeCode,
+                   COALESCE(paidTbl.total, 0) AS paidAmount
+            FROM tblAssessments a
+            LEFT JOIN tblFees f ON f.feeID = a.feeID
+            LEFT JOIN (
+                SELECT pd.AssessmentID, SUM(pd.Amount) AS total
+                FROM tblPaymentDetails pd
+                JOIN tblAssessments a2 ON a2.assessmentID = pd.AssessmentID
+                WHERE a2.registrationNumber = ?
+                GROUP BY pd.AssessmentID
+            ) paidTbl ON paidTbl.AssessmentID = a.assessmentID
+            WHERE a.registrationNumber = ? AND COALESCE(a.isActive, 1) = 1
+            ORDER BY f.feeCode, a.assessmentID
+        ");
+        $stmt->execute([$registrationNumber, $registrationNumber]);
+
+        $referenceData = new \App\Services\ReferenceDataService();
+        $assessments = [];
+        $totalAssessed = 0.0;
+        $totalPaid = 0.0;
+        foreach ($stmt->fetchAll() as $row) {
+            $amount  = (float)($row['amount'] ?? 0);
+            $paid    = (float)($row['paidAmount'] ?? 0);
+            $totalAssessed += $amount;
+            $totalPaid     += $paid;
+            $status = $this->_classifyBalance($amount, $paid, false);
+            $assessments[] = [
+                'assessmentID'       => (string)($row['assessmentID'] ?? ''),
+                'feeCode'            => (string)($row['feeCode'] ?? ''),
+                'amount'             => number_format($amount, 2, '.', ''),
+                'paidAmount'         => number_format($paid, 2, '.', ''),
+                'balance'            => number_format($amount - $paid, 2, '.', ''),
+                'balanceStatus'      => $status,
+                'balanceStatusLabel' => self::BALANCE_STATUS_LABELS[$status],
+            ];
+        }
+
+        echo json_encode([
+            'ok'                 => true,
+            'registrationNumber' => (string)$reg['RegistrationNumber'],
+            'studentNumber'      => (string)$reg['studentNumber'],
+            'studentName'        => $referenceData->buildStudentFullName($reg),
+            'academicYear'       => (string)($reg['academicYear'] ?? ''),
+            'semester'           => (string)($reg['semester'] ?? ''),
+            'assessments'        => $assessments,
+            'totalAssessed'      => number_format($totalAssessed, 2, '.', ''),
+            'totalPaid'          => number_format($totalPaid, 2, '.', ''),
+            'outstandingBalance' => number_format($totalAssessed - $totalPaid, 2, '.', ''),
+        ]);
+    }
+
     // ── Balance status helpers ──────────────────────────────────────────
 
     private function _newStatusCounts(): array
