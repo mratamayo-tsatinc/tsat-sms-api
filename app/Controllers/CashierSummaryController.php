@@ -1175,9 +1175,29 @@ class CashierSummaryController
             $params[] = $startBound->format('Y-m-d H:i:s');
             $params[] = $endBound->format('Y-m-d H:i:s');
         } else {
+            // paymentDate mode — bound by the EXACT start/end day in SQL, not
+            // just by year. The old year-only bound loaded every payment of
+            // the year (tens of thousands of rows, all columns) and threw
+            // almost all of them away in PHP, which is what made a one-day
+            // report take ~20s. The expanded OR form below (instead of a
+            // row-value comparison such as (Y,M,D) >= (?,?,?)) is used on
+            // purpose: MySQL and MariaDB both turn it into an index range scan
+            // on idx_payments_paymentyear_month_day. The coarse year BETWEEN
+            // stays as the first condition so the index is usable even if the
+            // optimizer declines the OR ranges. The exact PHP date check
+            // further down still runs and is unchanged, so results are the
+            // same — only fewer rows are fetched.
+            $sy = (int)$startBound->format('Y'); $sm = (int)$startBound->format('n'); $sd = (int)$startBound->format('j');
+            $ey = (int)$endBound->format('Y');   $em = (int)$endBound->format('n');   $ed = (int)$endBound->format('j');
+
             $conditions[] = 'p.PaymentYear BETWEEN ? AND ?';
-            $params[] = (int)$startBound->format('Y');
-            $params[] = (int)$endBound->format('Y');
+            array_push($params, $sy, $ey);
+
+            $conditions[] = '(p.PaymentYear > ? OR (p.PaymentYear = ? AND (p.PaymentMonthNumber > ? OR (p.PaymentMonthNumber = ? AND p.PaymentDay >= ?))))';
+            array_push($params, $sy, $sy, $sm, $sm, $sd);
+
+            $conditions[] = '(p.PaymentYear < ? OR (p.PaymentYear = ? AND (p.PaymentMonthNumber < ? OR (p.PaymentMonthNumber = ? AND p.PaymentDay <= ?))))';
+            array_push($params, $ey, $ey, $em, $em, $ed);
         }
 
         if (!$wantAll) {
