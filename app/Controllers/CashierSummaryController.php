@@ -38,6 +38,23 @@ class CashierSummaryController
     // Keep every entry lowercase — comparison lowercases both sides.
     private const ADMIN_EMAILS = ['administrator@tsatinc.edu.ph'];
 
+    // ── Outstanding Balance report: balance status ──────────────────────
+    // Same epsilon balances() uses to decide "fully paid".
+    private const BALANCE_EPSILON = 0.009;
+
+    // Accepted values for ?balanceStatus=. 'all' and 'outstanding' are
+    // filter-only groupings; the other five are the per-record statuses
+    // returned as balanceStatus on every record (see _classifyBalance()).
+    private const BALANCE_STATUS_FILTERS = ['all', 'outstanding', 'unpaid', 'partial', 'paid', 'overpaid', 'no_assessment'];
+
+    private const BALANCE_STATUS_LABELS = [
+        'unpaid'        => 'Unpaid',
+        'partial'       => 'Partially Paid',
+        'paid'          => 'Fully Paid',
+        'overpaid'      => 'Overpaid',
+        'no_assessment' => 'No Assessment',
+    ];
+
     private function _isAdmin(string $email): bool
     {
         return in_array(strtolower(trim($email)), self::ADMIN_EMAILS, true);
@@ -368,16 +385,33 @@ class CashierSummaryController
     //   &sectionID=<sectionID>                            (optional)
     //   &yearLevel=<yearLevel>                            (optional)
     //   &feeIDs=<comma-separated feeID list>              (optional, mode=fee only — see below)
+    //   &balanceStatus=<all|outstanding|unpaid|partial|paid|overpaid|no_assessment>
+    //                                                     (optional, default 'outstanding' — see below)
     //   &email=<caller email>                             (optional — see 'preparedBy' below)
     //
     // Read-only, hard-scoped to the active term (same as balances() /
     // outstandingBalanceBootstrap() above — no "all terms" toggle here).
     //
     // Two report shapes off one endpoint:
-    //   mode=account — one row per registration with outstanding balance
-    //                  (_buildAccountModeRecords()).
-    //   mode=fee     — one row per unpaid/partially-paid assessment line
+    //   mode=account — one row per registration (_buildAccountModeRecords()).
+    //   mode=fee     — one row per active assessment line
     //                  (_buildFeeModeRecords()).
+    //
+    // balanceStatus — which records to return. Every in-scope record is
+    // classified by _classifyBalance() into exactly one of: unpaid
+    // (balance owed, nothing paid), partial (balance owed, some paid),
+    // paid (assessed and fully settled), overpaid (paid more than
+    // assessed), no_assessment (mode=account only: registration with no
+    // active assessment). Filter values: 'all' = every status;
+    // 'outstanding' = unpaid + partial (the report's original behavior,
+    // kept as the default when the param is omitted so existing callers
+    // are unaffected); any single status = just that status.
+    //
+    // The response always carries scopeCount (records matching the
+    // student/class/program/year-level/fee filters BEFORE the status
+    // filter) and statusCounts (that same scope broken down by status).
+    // That lets a client tell "nobody is in scope" apart from "everyone
+    // in scope is fully paid" when records comes back empty.
     //
     // feeIDs — narrows mode=fee down to a chosen subset of fees (the
     // dropdown is populated from outstandingBalanceBootstrap()'s
@@ -434,6 +468,16 @@ class CashierSummaryController
         $sectionID = trim($_GET['sectionID'] ?? '');
         $yearLevel = trim($_GET['yearLevel'] ?? '');
 
+        // balanceStatus — optional; blank/omitted keeps the original
+        // outstanding-only behavior (see docblock above).
+        $balanceStatus = strtolower(trim($_GET['balanceStatus'] ?? ''));
+        if ($balanceStatus === '') { $balanceStatus = 'outstanding'; }
+        if (!in_array($balanceStatus, self::BALANCE_STATUS_FILTERS, true)) {
+            http_response_code(422);
+            echo json_encode(['ok' => false, 'message' => 'balanceStatus must be one of: ' . implode(', ', self::BALANCE_STATUS_FILTERS) . '.']);
+            return;
+        }
+
         // email — optional. When supplied, resolved to a display name via
         // the same _resolveUserDisplayName() helper used by bootstrap()'s
         // selfName/cashiers and report()'s generatedBy above, so the
@@ -480,16 +524,31 @@ class CashierSummaryController
 
         $where = implode(' AND ', $conditions);
 
+        $statusCounts = $this->_newStatusCounts();
         $records = $mode === 'account'
-            ? $this->_buildAccountModeRecords($db, $where, $params)
-            : $this->_buildFeeModeRecords($db, $where, $params);
+            ? $this->_buildAccountModeRecords($db, $where, $params, $balanceStatus, $statusCounts)
+            : $this->_buildFeeModeRecords($db, $where, $params, $balanceStatus, $statusCounts);
 
-        $grandOutstanding = array_sum(array_map(fn($r) => (float)$r['balanceRaw'], $records));
+        // grandOutstanding sums POSITIVE balances only. With the status
+        // filter now able to return overpaid records, a plain sum of
+        // balanceRaw would let an overpayment silently cancel out what
+        // another student still owes. grandAssessed / grandPaid are plain
+        // sums over the returned records.
+        $grandOutstanding = 0.0;
+        $grandAssessed    = 0.0;
+        $grandPaid        = 0.0;
+        foreach ($records as $r) {
+            $grandAssessed += (float)$r['assessedRaw'];
+            $grandPaid     += (float)$r['paidRaw'];
+            if ((float)$r['balanceRaw'] > self::BALANCE_EPSILON) {
+                $grandOutstanding += (float)$r['balanceRaw'];
+            }
+        }
 
-        // Strip the internal-only balanceRaw field before it goes over the
-        // wire — it exists purely to compute grandOutstanding above.
+        // Strip the internal-only raw fields before they go over the
+        // wire — they exist purely to compute the grand totals above.
         $records = array_map(function ($r) {
-            unset($r['balanceRaw']);
+            unset($r['balanceRaw'], $r['assessedRaw'], $r['paidRaw']);
             return $r;
         }, $records);
 
@@ -498,9 +557,15 @@ class CashierSummaryController
             'mode'             => $mode,
             'academicYear'     => $term['academicYear'],
             'semester'         => $term['semester'],
-            'filters'          => ['q' => $q, 'programID' => $programID, 'sectionID' => $sectionID, 'yearLevel' => $yearLevel, 'feeIDs' => $feeIDs],
+            'filters'          => ['q' => $q, 'programID' => $programID, 'sectionID' => $sectionID, 'yearLevel' => $yearLevel, 'feeIDs' => $feeIDs, 'balanceStatus' => $balanceStatus],
             'count'            => count($records),
+            // Records in scope before the balanceStatus filter, and the
+            // status breakdown of that scope — see docblock above.
+            'scopeCount'       => array_sum($statusCounts),
+            'statusCounts'     => $statusCounts,
             'records'          => $records,
+            'grandAssessed'    => number_format($grandAssessed, 2, '.', ''),
+            'grandPaid'        => number_format($grandPaid, 2, '.', ''),
             'grandOutstanding' => number_format($grandOutstanding, 2, '.', ''),
             'generatedAt'      => date('Y-m-d H:i:s'),
             'preparedBy'       => $preparedBy,
@@ -508,7 +573,38 @@ class CashierSummaryController
         ]);
     }
 
-    // ── Per Account — one row per registration with outstanding balance,
+    // ── Balance status helpers ──────────────────────────────────────────
+
+    private function _newStatusCounts(): array
+    {
+        return ['unpaid' => 0, 'partial' => 0, 'paid' => 0, 'overpaid' => 0, 'no_assessment' => 0];
+    }
+
+    // Classifies one record into exactly one status.
+    //   $zeroIsNoAssessment — true for mode=account, where assessed == 0
+    //   means the registration has no active assessment. In mode=fee each
+    //   row IS an assessment line, so a zero-amount line has nothing owing
+    //   and is simply 'paid'.
+    private function _classifyBalance(float $assessed, float $paid, bool $zeroIsNoAssessment): string
+    {
+        $balance = $assessed - $paid;
+        if ($balance > self::BALANCE_EPSILON) {
+            return $paid > self::BALANCE_EPSILON ? 'partial' : 'unpaid';
+        }
+        if ($balance < -self::BALANCE_EPSILON) {
+            return 'overpaid';
+        }
+        return ($zeroIsNoAssessment && $assessed <= self::BALANCE_EPSILON) ? 'no_assessment' : 'paid';
+    }
+
+    private function _statusMatchesFilter(string $status, string $filter): bool
+    {
+        if ($filter === 'all') { return true; }
+        if ($filter === 'outstanding') { return $status === 'unpaid' || $status === 'partial'; }
+        return $status === $filter;
+    }
+
+    // ── Per Account — one row per registration (narrowed by $balanceStatus),
     // aggregating ALL active assessments on that registration vs. ALL
     // payment-detail amounts allocated to those assessments.
     //
@@ -528,7 +624,7 @@ class CashierSummaryController
     // backdated), while dateCreated is the real encoding timestamp — the
     // payment with the latest transaction date is not necessarily the one
     // encoded last, so these can point at two different underlying rows.
-    private function _buildAccountModeRecords($db, string $where, array $params): array
+    private function _buildAccountModeRecords($db, string $where, array $params, string $balanceStatus, array &$statusCounts): array
     {
         $sql = "
             SELECT
@@ -573,7 +669,12 @@ class CashierSummaryController
             $assessed = (float)($row['totalAssessed'] ?? 0);
             $paid     = (float)($row['totalPaid'] ?? 0);
             $balance  = $assessed - $paid;
-            if ($balance <= 0.009) continue; // outstanding-only, same epsilon as balances()
+
+            // Every in-scope registration is counted BEFORE the status
+            // filter so statusCounts describes the whole scope.
+            $status = $this->_classifyBalance($assessed, $paid, true);
+            $statusCounts[$status]++;
+            if (!$this->_statusMatchesFilter($status, $balanceStatus)) continue;
 
             $out[] = [
                 'registrationNumber' => (string)($row['RegistrationNumber'] ?? ''),
@@ -599,7 +700,11 @@ class CashierSummaryController
                 // assessments/payments, not just this one fee.
                 'paymentDateDisplay' => $paid > 0.009 ? $this->_formatAggregatedPaymentDate($row['lastPaymentDateRaw'] ?? null) : null,
                 'dateCreatedDisplay' => $paid > 0.009 ? $this->_formatAggregatedDateCreated($row['lastDateCreatedRaw'] ?? null) : null,
+                'balanceStatus'      => $status,
+                'balanceStatusLabel' => self::BALANCE_STATUS_LABELS[$status],
                 'balanceRaw'         => $balance,
+                'assessedRaw'        => $assessed,
+                'paidRaw'            => $paid,
             ];
         }
 
@@ -613,7 +718,7 @@ class CashierSummaryController
     // paymentDateDisplay/dateCreatedDisplay below). Same tblPayments join
     // and backdating rationale as _buildAccountModeRecords() above, scoped
     // to this one assessmentID instead of the whole registration.
-    private function _buildFeeModeRecords($db, string $where, array $params): array
+    private function _buildFeeModeRecords($db, string $where, array $params, string $balanceStatus, array &$statusCounts): array
     {
         $sql = "
             SELECT
@@ -653,7 +758,11 @@ class CashierSummaryController
             $amount  = (float)($row['amount'] ?? 0);
             $paid    = (float)($row['paidAmount'] ?? 0);
             $balance = $amount - $paid;
-            if ($balance <= 0.009) continue; // outstanding-only, same epsilon as balances()
+
+            // Counted BEFORE the status filter — see the account-mode note.
+            $status = $this->_classifyBalance($amount, $paid, false);
+            $statusCounts[$status]++;
+            if (!$this->_statusMatchesFilter($status, $balanceStatus)) continue;
 
             $out[] = [
                 'assessmentID'       => (string)($row['assessmentID'] ?? ''),
@@ -676,7 +785,11 @@ class CashierSummaryController
                 // so the frontend can cleanly hide the line.
                 'paymentDateDisplay' => $paid > 0.009 ? $this->_formatAggregatedPaymentDate($row['lastPaymentDateRaw'] ?? null) : null,
                 'dateCreatedDisplay' => $paid > 0.009 ? $this->_formatAggregatedDateCreated($row['lastDateCreatedRaw'] ?? null) : null,
+                'balanceStatus'      => $status,
+                'balanceStatusLabel' => self::BALANCE_STATUS_LABELS[$status],
                 'balanceRaw'         => $balance,
+                'assessedRaw'        => $amount,
+                'paidRaw'            => $paid,
             ];
         }
 
